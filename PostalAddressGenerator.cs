@@ -6,10 +6,19 @@ internal static class PostalAddressGenerator
     private const int BlockSize = 64;
     private const string DefaultZipUrl = "https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip";
 
-    public static void Generate(string csvPath, string outputPath)
+    public static void Generate(string csvPath, string outputPath, bool downloadLatest = false)
     {
-        EnsureCsvExists(csvPath);
+        var sourceLastModified = EnsureCsvExists(csvPath, downloadLatest);
+        GenerateFromCsv(csvPath, outputPath, sourceLastModified);
+    }
 
+    public static void GenerateLatest(string csvPath, string outputPath)
+    {
+        Generate(csvPath, outputPath, downloadLatest: true);
+    }
+
+    private static void GenerateFromCsv(string csvPath, string outputPath, DateTimeOffset? sourceLastModified)
+    {
         var wordIds = new Dictionary<string, int>();
         var words = new List<string>();
         var rows = new SortedDictionary<int, (int Pref, int City, int Town)>();
@@ -82,6 +91,17 @@ internal static class PostalAddressGenerator
                 private const int BlockSize = {{BlockSize}};
                 private const int RecordCount = {{rows.Count}};
                 private const int WordCount = {{words.Count}};
+                public const string SourceUrl = {{Literal(DefaultZipUrl, escapeAll: false)}};
+                public static DateTimeOffset? SourceLastModified { get; } = {{DateTimeOffsetLiteral(sourceLastModified)}};
+
+                public readonly record struct AddressInfo(
+                    string PostalCode,
+                    string Prefecture,
+                    string City,
+                    string Town)
+                {
+                    public string Address => string.Concat(Prefecture, City, Town);
+                }
 
                 private const string Words = {{Literal(wordTable.ToString(), escapeAll: false)}};
                 private static readonly ushort[] WordOffsets = {{UShortArrayLiteral(wordOffsets)}};
@@ -96,17 +116,41 @@ internal static class PostalAddressGenerator
                 public static bool TryGetAddress(string postalCode, out string address)
                 {
                     address = "";
-                    if (!TryParsePostalCode(postalCode, out var code))
+                    if (!TryGetAddressInfo(postalCode, out var info))
                     {
                         return false;
                     }
 
-                    return TryGetAddress(code, out address);
+                    address = info.Address;
+                    return true;
                 }
 
                 public static bool TryGetAddress(int postalCode, out string address)
                 {
                     address = "";
+                    if (!TryGetAddressInfo(postalCode, out var info))
+                    {
+                        return false;
+                    }
+
+                    address = info.Address;
+                    return true;
+                }
+
+                public static bool TryGetAddressInfo(string postalCode, out AddressInfo addressInfo)
+                {
+                    addressInfo = default;
+                    if (!TryParsePostalCode(postalCode, out var code))
+                    {
+                        return false;
+                    }
+
+                    return TryGetAddressInfo(code, out addressInfo);
+                }
+
+                public static bool TryGetAddressInfo(int postalCode, out AddressInfo addressInfo)
+                {
+                    addressInfo = default;
                     var block = FindBlock(postalCode);
                     if (block < 0)
                     {
@@ -129,7 +173,11 @@ internal static class PostalAddressGenerator
 
                         if (code == postalCode)
                         {
-                            address = ConcatWords(pref, city, town);
+                            addressInfo = new AddressInfo(
+                                code.ToString("D7"),
+                                GetWord(pref),
+                                GetWord(city),
+                                GetWord(town));
                             return true;
                         }
 
@@ -163,18 +211,11 @@ internal static class PostalAddressGenerator
                     return hi;
                 }
 
-                private static string ConcatWords(int pref, int city, int town)
+                private static string GetWord(int id)
                 {
-                    var prefStart = GetWordStart(pref);
-                    var cityStart = GetWordStart(city);
-                    var townStart = GetWordStart(town);
-                    var prefLength = Words.IndexOf('\0', prefStart) - prefStart;
-                    var cityLength = Words.IndexOf('\0', cityStart) - cityStart;
-                    var townLength = Words.IndexOf('\0', townStart) - townStart;
-                    return string.Concat(
-                        Words.AsSpan(prefStart, prefLength),
-                        Words.AsSpan(cityStart, cityLength),
-                        Words.AsSpan(townStart, townLength));
+                    var start = GetWordStart(id);
+                    var length = Words.IndexOf('\0', start) - start;
+                    return Words.Substring(start, length);
                 }
 
                 private static int GetWordStart(int id)
@@ -237,14 +278,14 @@ internal static class PostalAddressGenerator
             """;
 
         File.WriteAllText(outputPath, source, Encoding.UTF8);
-        Console.WriteLine($"records={rows.Count}, words={words.Count}, chars: words={wordTable.Length}, offsets={wordOffsets.Count}, recordBytes={records.Count}");
+        Console.WriteLine($"records={rows.Count}, words={words.Count}, chars: words={wordTable.Length}, offsets={wordOffsets.Count}, recordBytes={records.Count}, sourceLastModified={sourceLastModified?.ToString("O") ?? "(none)"}");
     }
 
-    private static void EnsureCsvExists(string csvPath)
+    private static DateTimeOffset? EnsureCsvExists(string csvPath, bool downloadLatest)
     {
-        if (File.Exists(csvPath))
+        if (!downloadLatest && File.Exists(csvPath))
         {
-            return;
+            return null;
         }
 
         var directory = Path.GetDirectoryName(Path.GetFullPath(csvPath));
@@ -254,10 +295,14 @@ internal static class PostalAddressGenerator
         }
 
         var zipPath = Path.Combine(directory ?? ".", "utf_ken_all.zip");
+        DateTimeOffset? sourceLastModified;
         using (var client = new HttpClient())
-        using (var stream = client.GetStreamAsync(DefaultZipUrl).GetAwaiter().GetResult())
-        using (var file = File.Create(zipPath))
+        using (var response = client.GetAsync(DefaultZipUrl, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
         {
+            response.EnsureSuccessStatusCode();
+            sourceLastModified = response.Content.Headers.LastModified?.ToUniversalTime();
+            using var stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult();
+            using var file = File.Create(zipPath);
             stream.CopyTo(file);
         }
 
@@ -273,6 +318,7 @@ internal static class PostalAddressGenerator
         }
 
         entry.ExtractToFile(csvPath, overwrite: true);
+        return sourceLastModified;
     }
 
     private static int GetWordId(string word, Dictionary<string, int> wordIds, List<string> words)
@@ -407,6 +453,17 @@ internal static class PostalAddressGenerator
 
         builder.Append('"');
         return builder.ToString();
+    }
+
+    private static string DateTimeOffsetLiteral(DateTimeOffset? value)
+    {
+        if (value == null)
+        {
+            return "null";
+        }
+
+        var utc = value.Value.ToUniversalTime();
+        return $"new DateTimeOffset({utc.Year}, {utc.Month}, {utc.Day}, {utc.Hour}, {utc.Minute}, {utc.Second}, TimeSpan.Zero)";
     }
 
     private static string UShortArrayLiteral(IReadOnlyList<ushort> values)

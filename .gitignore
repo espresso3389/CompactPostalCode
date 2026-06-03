@@ -1,4 +1,6 @@
+.vs/
 bin/
 obj/
 *.csv
 *.zip
+.utf_ken_all_extract/

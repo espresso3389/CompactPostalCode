@@ -8,9 +8,24 @@ if (args.Length >= 1 && args.Length <= 3 && args[0] == "generate")
     return;
 }
 
+if (args.Length >= 1 && args.Length <= 3 && args[0] == "generate-latest")
+{
+    var csvPath = args.Length >= 2 ? args[1] : "utf_ken_all.csv";
+    var outputPath = args.Length >= 3 ? args[2] : "PostalAddressDb.cs";
+    PostalAddressGenerator.GenerateLatest(csvPath, outputPath);
+    return;
+}
+
 foreach (var postalCode in args.Length == 0 ? ["0600000", "1000001", "9040000"] : args)
 {
-    Console.WriteLine($"{postalCode}: {PostalAddressDb.TryGetAddress(postalCode, out var address)} {address}");
+    if (PostalAddressDb.TryGetAddressInfo(postalCode, out var info))
+    {
+        Console.WriteLine($"{postalCode}: True {info.PostalCode} {info.Prefecture} {info.City} {info.Town}");
+    }
+    else
+    {
+        Console.WriteLine($"{postalCode}: False");
+    }
 }
 
 if (args.Length == 0)
